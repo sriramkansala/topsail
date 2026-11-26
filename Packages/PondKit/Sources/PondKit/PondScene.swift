@@ -1,17 +1,22 @@
 import CoreGraphics
 import Foundation
+import simd
 
 /// A koi pond in pixel art, drawn on a 45° diamond lattice.
 ///
 /// Every cell is one "pixel", a small diamond. Neighbouring cells of one colour merge; wherever two
 /// colours meet, a thin ink line runs along the boundary, like a text-mode grid tilted 45°. The
 /// still pond is sampled from `PondArt` and pushed through hue ramps with horizontal brush-streak
-/// noise and ordered dithering; koi, their shadows, ripples and glints are drawn into the same
-/// lattice every frame. The palette is the night one: the water sinks almost to black, so the
-/// pond reads as part of the island and only the koi and the lilies keep their light.
+/// noise and ordered dithering; the koi (`Koi`), their shadows, ripples, food and fireflies are
+/// drawn into the same lattice every frame. The palette is the night one: the water sinks almost
+/// to black, so the pond reads as part of the island and only the koi and the lilies keep their
+/// light.
 ///
-/// The prototype this was ported from, with the day palette and the pipeline stage by stage, is in
-/// `prototypes/koi-pond` at the top of the repository.
+/// The pond answers the pointer: moving it across the water leaves a wake, a quick pass startles
+/// the koi near it, and a pointer left resting draws them over to look.
+///
+/// The browser prototype the still pond was ported from, with the day palette and the pipeline
+/// stage by stage, is in `prototypes/koi-pond` at the top of the repository.
 @MainActor
 public final class PondScene {
     public struct Config {
@@ -19,9 +24,9 @@ public final class PondScene {
         public var size: CGSize
         public var scale: CGFloat = 2
         /// A diamond's width, in points.
-        public var cell: CGFloat = 5
+        public var cell: CGFloat = 4
         /// The ink lines' width, in points.
-        public var line: CGFloat = 1
+        public var line: CGFloat = 0.75
         /// The part of the art (0...1 each way) that fills the pond; nil fits it to cover.
         public var crop: CGRect? = nil
         /// Black above the lower bound, dissolving into the pond by the upper one, in points from the top.
@@ -34,10 +39,12 @@ public final class PondScene {
         /// Ink lines between a koi's own colour patches; off for very small koi, which read better
         /// as one shape with one outline.
         public var koiLines = true
+        /// Fireflies drifting over the pond.
+        public var fireflies = 0
         public var seed: Int32 = 7
 
-        public init(size: CGSize, scale: CGFloat = 2, cell: CGFloat = 5, line: CGFloat = 1, crop: CGRect? = nil,
-                    fade: ClosedRange<CGFloat>? = nil, bounds: CGRect? = nil, koiLines: Bool = true) {
+        public init(size: CGSize, scale: CGFloat = 2, cell: CGFloat = 4, line: CGFloat = 0.75, crop: CGRect? = nil,
+                    fade: ClosedRange<CGFloat>? = nil, bounds: CGRect? = nil, koiLines: Bool = true, fireflies: Int = 0) {
             self.size = size
             self.scale = scale
             self.cell = cell
@@ -46,61 +53,14 @@ public final class PondScene {
             self.fade = fade
             self.bounds = bounds
             self.koiLines = koiLines
-        }
-    }
-
-    public final class Koi {
-        public enum Swim {
-            /// Roams the pond, steering clear of its edges and of other koi.
-            case wander
-            /// Crosses the pond once, left to right (1) or right to left (-1).
-            case pass(direction: Float)
-        }
-
-        public let kind: KoiKind
-        public let length: Float
-        public var x: Float
-        public var y: Float
-        public var heading: Float
-        public var speed: Float
-        public var swim: Swim
-        /// Drawn this much wider than the render: pixel proportions.
-        public var fat: Float
-        fileprivate var phase: Float
-        fileprivate var depth: Float = 0.3
-        fileprivate var turn: Float = 0
-        fileprivate var bend: Float = 0
-        fileprivate let amplitude: Float = 0.07
-        fileprivate let seed: Int32
-        fileprivate var t: Float
-        fileprivate var level = 0
-        fileprivate var cosH: Float = 1
-        fileprivate var sinH: Float = 0
-
-        public init(kind: KoiKind, length: Float, x: Float, y: Float, heading: Float, speed: Float,
-             swim: Swim = .wander, fat: Float = 1.6, seed: Int32) {
-            self.kind = kind
-            self.length = length
-            self.x = x
-            self.y = y
-            self.heading = heading
-            self.speed = speed
-            self.swim = swim
-            self.fat = fat
-            self.seed = seed
-            phase = Float(seed % 7)
-            t = Float(seed % 50)
-        }
-
-        /// Gone past the pond's edge after crossing it.
-        public func hasCrossed(width: Float) -> Bool {
-            guard case let .pass(direction) = swim else { return false }
-            return direction > 0 ? x > width + length * 0.6 : x < -length * 0.6
+            self.fireflies = fireflies
         }
     }
 
     public let config: Config
     public private(set) var koi: [Koi] = []
+    /// Where the pointer is over the pond, in points; nil when it is elsewhere. Set before each frame.
+    public var pointer: CGPoint?
 
     private let art: PondArt
     private let pw: Int, ph: Int, d: Float
@@ -109,19 +69,33 @@ public final class PondScene {
     private var cellOf: [Int32], nbA: [Int32], nbB: [Int32]
     private var idx: [UInt8], idx2: [UInt8], tone: [Float]
     private var mat: [UInt8], base: [Float], earth: [Float], still: [UInt8]
-    private var white: [Bool], finAlpha: [Float], touched: [Int] = []
     /// Cells a koi's body covers this frame.
     private var koiCell: [Bool], koiCells: [Int] = []
     private var blossoms: [Blossom] = []
     private var ripples: [Ripple] = []
     private var glints: [(cell: Int, until: Float)] = []
-    private var lure: (x: Float, y: Float, until: Float)?
+    private var pellets: [Pellet] = []
     private var time: Float = 0
     private var lastDate: Date?
     private let context: CGContext
 
+    // The pointer, as the pond has felt it.
+    private var lastPointer: SIMD2<Float>?
+    private var pointerSpeed: Float = 0
+    private var pointerRest: Float = 0
+    private var wakeRun: Float = 0
+
     private struct Ripple {
-        let x: Float, y: Float, t0: Float, speed: Float, life: Float, seed: Int32, splash: Bool
+        let x: Float, y: Float, t0: Float, speed: Float, life: Float, seed: Int32
+        /// A koi broke the surface: a few white cells at the centre while it is young.
+        let splash: Bool
+        /// A light touch (the pointer's wake, a koi's nibble): one faint ring.
+        let small: Bool
+    }
+
+    /// A bit of food on the water.
+    private struct Pellet {
+        let x: Float, y: Float, born: Float
     }
 
     private struct Blossom {
@@ -196,9 +170,7 @@ public final class PondScene {
         base = tone
         earth = tone
         still = idx
-        white = [Bool](repeating: false, count: N)
-        koiCell = white
-        finAlpha = tone
+        koiCell = [Bool](repeating: false, count: N)
         guard let context = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw * 4,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
@@ -209,7 +181,12 @@ public final class PondScene {
     // MARK: - Koi, food
 
     public func add(_ fish: Koi) {
-        fish.level = Self.level(length: fish.length, cell: Float(config.cell))
+        let cell = Float(config.cell)
+        // The sprite size that puts about two of its pixels in each cell, so patches stay whole.
+        fish.level = min(3, max(0, Int(log2(256 / fish.length * cell / 1.6).rounded())))
+        fish.detailed = fish.length / cell >= 20
+        fish.eyeRadius = cell * 0.55
+        fish.pose()
         koi.append(fish)
     }
 
@@ -217,17 +194,15 @@ public final class PondScene {
         koi.removeAll { $0 === fish }
     }
 
-    /// Food dropped on the water: a ripple, and the koi come for it.
+    /// Food dropped on the water: a few pellets that float where they fall until a koi takes them.
     public func feed(at point: CGPoint) {
-        let x = Float(point.x), y = Float(point.y)
-        ripple(x: x, y: y, splash: false)
-        lure = (x, y, time + 9)
-    }
-
-    /// The sprite size for a koi this long: about three sprite pixels across each cell.
-    private static func level(length: Float, cell: Float) -> Int {
-        let perCell = 256 / length * cell
-        return min(3, max(0, Int(log2(perCell / 3).rounded(.down))))
+        let x = Float(point.x), y = Float(point.y), cell = Float(config.cell)
+        ripple(x: x, y: y, small: true)
+        for n in 0..<3 {
+            let a = Float(n) * 2.1 + Float.random(in: 0..<1), r = n == 0 ? 0 : cell * Float.random(in: 1.4..<2.6)
+            pellets.append(Pellet(x: x + cos(a) * r, y: y + sin(a) * r, born: time))
+        }
+        if pellets.count > 12 { pellets.removeFirst(pellets.count - 12) }
     }
 
     // MARK: - Frames
@@ -244,19 +219,17 @@ public final class PondScene {
 
     private func step(_ dt: Float) {
         time += dt
-        if let lure, time > lure.until { self.lure = nil }
+        feelPointer(dt)
+        pellets.removeAll { time - $0.born > 24 }
         for fish in koi {
-            switch fish.swim {
-            case .wander: wander(fish, dt)
-            case let .pass(direction): cross(fish, direction, dt)
-            }
-            fish.cosH = cos(fish.heading)
-            fish.sinH = sin(fish.heading)
+            swim(fish, dt)
+            fish.trail(dt)
+            fish.pose()
         }
-        if config.ripples, Float.random(in: 0..<1) < dt / 7 {
+        if config.ripples, Float.random(in: 0..<1) < dt / 9 {
             let r = swimBounds
             ripple(x: Float(r.minX) + Float.random(in: 0..<1) * Float(r.width),
-                   y: Float(r.minY) + Float.random(in: 0..<1) * Float(r.height), splash: false)
+                   y: Float(r.minY) + Float.random(in: 0..<1) * Float(r.height))
         }
         ripples.removeAll { time - $0.t0 >= $0.life }
     }
@@ -265,73 +238,157 @@ public final class PondScene {
         config.bounds ?? CGRect(origin: .zero, size: config.size)
     }
 
-    private func ripple(x: Float, y: Float, splash: Bool) {
-        ripples.append(Ripple(x: x, y: y, t0: time, speed: 15 + Float.random(in: 0..<6), life: 2.4 + Float.random(in: 0..<1),
-                              seed: Int32.random(in: 0..<1_000_000), splash: splash))
+    private func ripple(x: Float, y: Float, splash: Bool = false, small: Bool = false) {
+        ripples.append(Ripple(x: x, y: y, t0: time, speed: small ? 11 : 15 + Float.random(in: 0..<6),
+                              life: small ? 1.3 : 2.4 + Float.random(in: 0..<1),
+                              seed: Int32.random(in: 0..<1_000_000), splash: splash, small: small))
     }
 
-    private func wander(_ k: Koi, _ dt: Float) {
-        k.t += dt
-        let r = swimBounds
-        let x0 = Float(r.minX), y0 = Float(r.minY), x1 = Float(r.maxX), y1 = Float(r.maxY)
-        var turn = (Noise.value(k.t * 0.13, 0.5, k.seed) - 0.5) * 1.3
-        // Look ahead and steer back inside the bounds.
-        let la = k.length * 0.8, ax = k.x + cos(k.heading) * la, ay = k.y + sin(k.heading) * la
-        let m = min(k.length * 0.55, (y1 - y0) * 0.3)
-        var fx: Float = 0, fy: Float = 0
-        if ax < x0 + m { fx += (x0 + m - ax) / m }
-        if ax > x1 - m { fx -= (ax - (x1 - m)) / m }
-        if ay < y0 + m { fy += (y0 + m - ay) / m }
-        if ay > y1 - m { fy -= (ay - (y1 - m)) / m }
-        if let lure {
-            // Food on the water: every koi turns toward it; the first to reach it takes it.
-            let hx = k.x + cos(k.heading) * k.length * 0.45, hy = k.y + sin(k.heading) * k.length * 0.45
-            turn += Self.wrap(atan2(lure.y - k.y, lure.x - k.x) - k.heading) * 2.2
-            fx *= 0.3
-            fy *= 0.3
-            if hypot(lure.x - hx, lure.y - hy) < k.length * 0.18 {
-                ripple(x: lure.x, y: lure.y, splash: true)
-                self.lure = nil
+    /// The pointer over the water: it leaves a wake as it moves, a quick pass startles the koi it
+    /// brushes, and time spent resting is counted, for the curious.
+    private func feelPointer(_ dt: Float) {
+        guard let pointer, dt > 0 else {
+            lastPointer = pointer.map { SIMD2(Float($0.x), Float($0.y)) }
+            pointerSpeed = 0
+            pointerRest = 0
+            return
+        }
+        let p = SIMD2(Float(pointer.x), Float(pointer.y))
+        guard let last = lastPointer else {
+            lastPointer = p
+            return
+        }
+        let moved = simd_distance(p, last)
+        pointerSpeed = moved / dt
+        pointerRest = pointerSpeed < 18 ? pointerRest + dt : 0
+        if config.ripples, moved > 0.5 {
+            wakeRun += moved
+            if wakeRun > 26 {
+                wakeRun = 0
+                ripple(x: p.x, y: p.y, small: true)
             }
         }
-        if fx != 0 || fy != 0 {
-            turn += Self.wrap(atan2(fy, fx) - k.heading) * min(1.6, hypot(fx, fy)) * 1.4
+        if pointerSpeed > 380 {
+            for k in koi where time > k.startledUntil {
+                // Did the pointer's path pass close to the fish's head or shoulders?
+                let ab = p - last, shoulder = k.joint[2]
+                let s = min(1, max(0, simd_dot(shoulder - last, ab) / max(simd_length_squared(ab), 1e-3)))
+                let near = last + ab * s
+                guard simd_distance(near, shoulder) < 30 + k.length * 0.12 else { continue }
+                k.startledUntil = time + 0.9
+                k.fleeFrom = near
+                if config.ripples { ripple(x: k.joint[8].x, y: k.joint[8].y, splash: true) }
+            }
         }
-        // Give the others room: turn away from any koi close ahead.
-        for q in koi where q !== k {
-            let dx = q.x - k.x, dy = q.y - k.y, dist = hypot(dx, dy), near = (k.length + q.length) * 0.55
-            guard dist < near, dist > 1e-3 else { continue }
-            let da = Self.wrap(atan2(dy, dx) - k.heading)
-            if abs(da) < 1.6 { turn -= (da < 0 ? -1 : 1) * (1 - dist / near) * 1.6 }
-        }
-        turn = min(1.3, max(-1.3, turn))
-        k.turn += (turn - k.turn) * (1 - exp(-dt * 2.2))
-        k.heading += k.turn * dt
-        let speed = k.speed * (lure != nil ? 1.9 : 0.5 + 0.75 * Noise.value(k.t * 0.07, 3.3, k.seed + 9))
-        k.x += cos(k.heading) * speed * dt
-        k.y += sin(k.heading) * speed * dt
-        k.phase += dt * (1.5 + 3.4 * speed / k.speed)
-        // The body follows the arc it turns along.
-        k.bend = min(0.3, max(-0.3, 0.5 * (k.turn / max(speed, 1)) * k.length))
-        k.depth = 0.5 + 0.5 * sin(k.t * 0.045 + Float(k.seed))
-        if config.ripples, k.depth < 0.1, Float.random(in: 0..<1) < dt * 0.25 {
-            ripple(x: k.x + cos(k.heading) * k.length * 0.42, y: k.y + sin(k.heading) * k.length * 0.42, splash: true)
-        }
+        lastPointer = p
     }
 
-    /// A koi crossing once, with a slight weave, near the surface.
-    private func cross(_ k: Koi, _ direction: Float, _ dt: Float) {
+    /// One fish's next moment: where it wants to go, how hard it swims, then the move.
+    private func swim(_ k: Koi, _ dt: Float) {
         k.t += dt
-        let wave = k.t * 0.8 + Float(k.seed)
-        k.heading = (direction > 0 ? 0 : .pi) + 0.1 * cos(wave) * direction
-        k.x += cos(k.heading) * k.speed * dt
-        k.y = Float(config.size.height) / 2 + sin(wave) * 3
-        k.phase += dt * 5
-        k.bend = 0
-        k.depth = 0.15
-        if config.ripples, Float.random(in: 0..<1) < dt * 0.15 {
-            ripple(x: k.x + direction * k.length * 0.42, y: k.y, splash: true)
+        var turn: Float = 0, effort: Float = 0.06, top = k.speed * 1.5, sharpest: Float = 1.25
+        switch k.swim {
+        case let .pass(direction):
+            // Straight across with a slight weave, held to the middle, near the surface.
+            let wanted = (direction > 0 ? 0 : Float.pi) + 0.14 * sin(k.t * 0.7 + Float(k.seed))
+                + (Float(config.size.height) / 2 - k.y) * 0.03 * direction
+            turn = Self.wrap(wanted - k.heading) * 2
+            effort = 0.5
+            top = k.speed * 1.24 // so that this steady effort settles at its cruising speed
+            k.depth = 0.15
+            if config.ripples, Float.random(in: 0..<1) < dt * 0.12 { ripple(x: k.x, y: k.y, splash: true) }
+
+        case .wander:
+            // A kick of the tail, then a glide.
+            if time >= k.nextKick {
+                k.kickUntil = time + 0.45 + Float.random(in: 0..<0.5)
+                k.nextKick = k.kickUntil + 1 + Float.random(in: 0..<2.8)
+            }
+            if time < k.kickUntil { effort = 0.62 }
+            turn = (Noise.value(k.t * 0.11, 0.5, k.seed) - 0.5) * 1.2
+
+            // Look ahead and steer back inside the bounds.
+            let r = swimBounds
+            let x0 = Float(r.minX), y0 = Float(r.minY), x1 = Float(r.maxX), y1 = Float(r.maxY)
+            let ahead = k.nose + SIMD2(cos(k.heading), sin(k.heading)) * (k.length * 0.45)
+            let m = min(k.length * 0.5, (y1 - y0) * 0.3)
+            var push = SIMD2<Float>(0, 0)
+            if ahead.x < x0 + m { push.x += (x0 + m - ahead.x) / m }
+            if ahead.x > x1 - m { push.x -= (ahead.x - (x1 - m)) / m }
+            if ahead.y < y0 + m { push.y += (y0 + m - ahead.y) / m }
+            if ahead.y > y1 - m { push.y -= (ahead.y - (y1 - m)) / m }
+
+            var surfacing = false
+            let nose = k.nose, food = pellets
+            if let i = food.indices.min(by: { simd_distance_squared(nose, SIMD2(food[$0].x, food[$0].y))
+                                                < simd_distance_squared(nose, SIMD2(food[$1].x, food[$1].y)) }) {
+                // Food: straight for the nearest pellet, and the first there takes it.
+                let pellet = SIMD2(food[i].x, food[i].y), to = pellet - nose
+                turn += Self.wrap(atan2(to.y, to.x) - k.heading) * 2.6
+                effort = 0.8
+                top = k.speed * 2.1
+                push *= 0.3
+                surfacing = true
+                if simd_length(to) < max(Float(config.cell) * 1.6, k.length * 0.05) {
+                    pellets.remove(at: i)
+                    if config.ripples { ripple(x: pellet.x, y: pellet.y, splash: true) }
+                    k.kickUntil = 0
+                }
+            } else if let pointer, pointerRest > 0.9, pointerRest < 10 {
+                // A pointer left resting over the water: come and look, then lose interest.
+                let to = SIMD2(Float(pointer.x), Float(pointer.y)) - k.nose, dist = simd_length(to)
+                if dist < 190 {
+                    surfacing = true
+                    if dist > k.length * 0.28 {
+                        turn += Self.wrap(atan2(to.y, to.x) - k.heading) * 1.7
+                        effort = max(effort, 0.42)
+                        push *= 0.5
+                    } else {
+                        effort = 0.04
+                        if config.ripples, Float.random(in: 0..<1) < dt * 0.5 { ripple(x: k.x, y: k.y, small: true) }
+                    }
+                }
+            }
+            if push != SIMD2(0, 0) {
+                turn += Self.wrap(atan2(push.y, push.x) - k.heading) * min(1.6, simd_length(push)) * 1.5
+                effort = max(effort, 0.3)
+            }
+            // Give the others room: turn away from any koi close ahead.
+            for q in koi where q !== k {
+                let to = q.joint[3] - k.nose, dist = simd_length(to), near = (k.length + q.length) * 0.42
+                guard dist < near, dist > 1e-3 else { continue }
+                let da = Self.wrap(atan2(to.y, to.x) - k.heading)
+                if abs(da) < 1.5 { turn -= (da < 0 ? -1 : 1) * (1 - dist / near) * 1.7 }
+            }
+            if time < k.startledUntil {
+                // Startled: turn hard away from what passed and dart.
+                let away = k.nose - k.fleeFrom
+                turn = Self.wrap(atan2(away.y, away.x) - k.heading) * 6 + turn * 0.3
+                effort = 1
+                top = k.speed * 3.4
+                sharpest = 5.5
+            }
+            let wantedDepth: Float = surfacing ? 0.1 : 0.5 + 0.5 * sin(k.t * 0.045 + Float(k.seed))
+            k.depth += (wantedDepth - k.depth) * (1 - exp(-dt * 0.8))
+            if config.ripples, k.depth < 0.14, effort > 0.5, Float.random(in: 0..<1) < dt * 0.2 {
+                ripple(x: k.joint[9].x, y: k.joint[9].y, small: true)
+            }
         }
+        let startled = time < k.startledUntil
+        turn = min(sharpest, max(-sharpest, turn))
+        k.turn += (turn - k.turn) * (1 - exp(-dt * (startled ? 10 : 2.4)))
+        k.heading += k.turn * dt
+        k.thrust += (effort - k.thrust) * (1 - exp(-dt * (effort > k.thrust ? 7 : 2.2)))
+        // The tail's push against the water's drag: quick to speed up, slow to coast down.
+        if startled {
+            k.velocity += (top - k.velocity) * (1 - exp(-dt * 6))
+        } else {
+            let wanted = k.thrust / 0.62 * top
+            k.velocity += (wanted - k.velocity) * (1 - exp(-dt * (wanted > k.velocity ? 2.6 : 0.8)))
+        }
+        k.x += cos(k.heading) * k.velocity * dt
+        k.y += sin(k.heading) * k.velocity * dt
+        k.phase += dt * (2.4 + 10 * k.thrust)
     }
 
     private static func wrap(_ a: Float) -> Float { atan2(sin(a), cos(a)) }
@@ -397,7 +454,7 @@ public final class PondScene {
             let row = Int32((Y / (cell / 2)).rounded(.down))
             let seg = Int32(((X + Noise.hash(row, 0, s) * 400) / (cell * 9)).rounded(.down))
             let jit: Float = Noise.hash(row, seg, s + 1) < 0.3 ? (Noise.hash(row, seg, s + 2) - 0.5) * cell * 3.2 : 0
-            let streak = 0.36 * (Noise.fbm(X / (cell * 10), Y / (cell * 0.75), s + 3) - 0.5)
+            let streak = 0.44 * (Noise.fbm(X / (cell * 12), Y / (cell * 0.75), s + 3) - 0.5)
             earth[i] = Noise.value(X / (cell * 13), Y / (cell * 2.1), s + 7)
             let F = flora.sample(X + jit, Y)
             var W = water.sample(X + jit, Y)
@@ -406,7 +463,7 @@ public final class PondScene {
             // Where the pads shade the bed, the flora render is darker than the bare water.
             let shade = max(0, lum(W) - l)
             // Brush smear: the water's light averaged along a short horizontal run.
-            let dx = cell * 1.4
+            let dx = cell * 2.2
             let wl = water.sample(X + jit - dx, Y), wr = water.sample(X + jit + dx, Y)
             W = ((W.0 + wl.0 + wr.0) / 3, (W.1 + wl.1 + wr.1) / 3, (W.2 + wl.2 + wr.2) / 3)
             var m = Material.water
@@ -418,9 +475,9 @@ public final class PondScene {
             }
             mat[i] = m.rawValue
             if m == .water {
-                // Bottoms out at navy and moss: the shade under a pad is deep, not a hole.
-                let t = max(-0.25, (lum(W) - lo) / (hi - lo) - shade * 2.4 / (hi - lo))
-                base[i] = 0.3 + 0.58 * t + streak
+                // The shade under a pad is deep water, not a hole in the pond.
+                let t = max(-0.06, (lum(W) - lo) / (hi - lo) - shade * 1.5 / (hi - lo))
+                base[i] = 0.32 + 0.5 * t + streak
             } else {
                 let t: Float = m == .pad ? (l - 0.22) / 0.5 : m == .gold ? (l - 0.45) / 0.45 : (l - 0.45) / 0.5
                 still[i] = Self.pick(m.ramp, min(1, max(0, t + streak * 0.8)), threshold(i), 2.6)
@@ -428,7 +485,7 @@ public final class PondScene {
         }
         // Blossoms: little five-cell flowers scattered over the pads.
         guard config.blossoms else { return }
-        for i in 0..<N where mat[i] == Material.pad.rawValue && Noise.hash(ca[i], cb[i], s + 11) <= 0.018 {
+        for i in 0..<N where mat[i] == Material.pad.rawValue && Noise.hash(ca[i], cb[i], s + 11) <= 0.011 {
             let petals = [i - B, i + B, i - 1, i + 1]
             guard petals.allSatisfy({ $0 >= 0 && $0 < N && mat[$0] == Material.pad.rawValue }) else { continue }
             let kind = Noise.hash(ca[i], cb[i], s + 12)
@@ -460,41 +517,49 @@ public final class PondScene {
         }
     }
 
-    private enum KoiHit { case none, body(UInt8, Float), fin(Float) }
+    /// The cell a point falls in, if it is on the pond.
+    private func cell(at p: SIMD2<Float>) -> Int? {
+        let s = Float(config.scale), X = p.x * s, Y = p.y * s
+        let a = Int(((X + Y) / d).rounded(.down)), b = Int(((X - Y) / d).rounded(.down))
+        guard a > aMin, a < aMax, b > bMin, b < bMax else { return nil }
+        let i = (a - aMin) * B + (b - bMin)
+        return live[i] ? i : nil
+    }
 
-    /// What of koi `k` covers the point (X, Y).
-    private func koiAt(_ k: Koi, _ X: Float, _ Y: Float) -> KoiHit {
-        let dx = X - k.x, dy = Y - k.y
-        let u = dx * k.cosH + dy * k.sinH, v = -dx * k.sinH + dy * k.cosH
-        let t = 0.5 - u / k.length
-        guard t >= 0, t <= 1 else { return .none }
-        let w = k.length * (k.amplitude * sin(k.phase - 5.5 * t) * (0.12 + 0.88 * t * t) + k.bend * t * t)
-        let S = art.koi[k.level], sc = Float(S.width) / k.length
-        let px = t * Float(S.width - 1), py = S.axis - (v - w) * sc / k.fat
-        guard py >= 0, py <= Float(S.height - 1) else { return .none }
-        let x0 = min(Int(px), S.width - 2), y0 = min(Int(py), S.height - 2)
-        let tx = px - Float(x0), ty = py - Float(y0), j = y0 * S.width + x0
-        func bilinear(_ m: [Float]) -> Float {
-            (m[j] * (1 - tx) + m[j + 1] * tx) * (1 - ty) + (m[j + S.width] * (1 - tx) + m[j + S.width + 1] * tx) * ty
-        }
-        let a = bilinear(S.alpha)
-        guard a >= 0.45 else { return .none }
-        let body = bilinear(S.body)
-        guard body >= 0.5 else { return .fin(a) }
-        return .body(S.kinds[k.kind.rawValue][Int(py.rounded()) * S.width + Int(px.rounded())], body)
+    /// The colour region of a koi's pattern at a place along and across its body, read from the
+    /// art: the cut-out's body is stretched over the drawn one.
+    private func region(of k: Koi, along: Float, across: Float) -> UInt8 {
+        let S = art.koi[k.level], map = S.kinds[k.kind.rawValue]
+        let x = min(S.last, max(S.first, S.first + Int((min(1, along / Koi.bodyEnd) * Float(S.last - S.first)).rounded())))
+        let y = min(S.height - 1, max(0, Int((S.mid[x] - across * S.half[x] * 0.9).rounded())))
+        var c = map[y * S.width + x]
+        if c < 2 { c = map[min(S.height - 1, Int(S.mid[x].rounded())) * S.width + x] }
+        return c < 2 ? (k.kind == .beni ? 4 : 2) : c
     }
 
     /// A koi colour region to a palette entry. Cream turns beige at the body's rim, a pixel
-    /// artist's roundness.
-    private static func koiColour(_ region: UInt8, body: Float) -> UInt8 {
-        let rim = body < 0.72
+    /// artist's roundness; a fish down deep takes on the water's blue.
+    private static func koiColour(_ region: UInt8, rim: Bool, deep: Bool) -> UInt8 {
         switch region {
         case 5: return P.ink
-        case 3: return P.red
-        case 4: return rim ? P.red : P.orange
-        default: return rim ? P.beige : P.cream
+        case 3: return deep && rim ? P.moss : P.red
+        case 4: return deep ? (rim ? P.moss : P.red) : (rim ? P.red : P.orange)
+        default: return deep ? (rim ? P.cobalt : P.steel) : (rim ? P.beige : P.cream)
         }
     }
+
+    /// One step lighter on the water's ramp; the earthy entries join it at steel.
+    private static let lighter: [UInt8] = {
+        var next = [UInt8](0..<17)
+        next[Int(P.ink)] = P.navy
+        next[Int(P.navy)] = P.cobalt
+        next[Int(P.cobalt)] = P.steel
+        next[Int(P.steel)] = P.pale
+        next[Int(P.pale)] = P.white
+        next[Int(P.moss)] = P.sage
+        next[Int(P.sage)] = P.steel
+        return next
+    }()
 
     private func compose() {
         let cell = Float(config.cell), s = config.seed, t = time
@@ -502,48 +567,24 @@ public final class PondScene {
         for i in 0..<N where live[i] && mat[i] == water {
             let X = cx[i], Y = cy[i]
             tone[i] = base[i] - 0.12
-                + 0.1 * (Noise.value(X / (cell * 6) - t * 0.35, Y / (cell * 1.1), s + 21) - 0.5)
-                + 0.07 * (Noise.value(X / (cell * 3) + t * 0.22, Y / (cell * 0.8) + t * 0.05, s + 22) - 0.5)
+                + 0.1 * (Noise.value(X / (cell * 7) - t * 0.22, Y / (cell * 1.1), s + 21) - 0.5)
+                + 0.06 * (Noise.value(X / (cell * 3.5) + t * 0.15, Y / (cell * 0.8) + t * 0.04, s + 22) - 0.5)
         }
-        for i in touched { white[i] = false; finAlpha[i] = 0 }
-        touched.removeAll(keepingCapacity: true)
         let fishes = koi.sorted { $0.depth > $1.depth }
-        // Shadows on the bed, and fins, which are translucent.
+        // Shadows on the bed: further from the fish the nearer it swims to the surface.
         for k in fishes {
-            let off = 1.1 - 0.7 * k.depth, r = k.length * 0.62
-            let ox = max(k.length * 0.09, cell * 0.8) * off, oy = max(k.length * 0.16, cell * 1.6) * off
-            cells(k.x - r + ox, k.y - r + oy, k.x + r + ox, k.y + r + oy) { i, x, y in
-                guard mat[i] == water, case .body = koiAt(k, x - ox, y - oy), Noise.hash(ca[i], cb[i], 99) > 0.12 else { return }
+            let off = 1.1 - 0.7 * k.depth
+            let shift = SIMD2(max(k.length * 0.06, cell * 0.8), max(k.length * 0.11, cell * 1.6)) * off
+            cells(k.lo.x + shift.x, k.lo.y + shift.y, k.hi.x + shift.x, k.hi.y + shift.y) { i, x, y in
+                guard mat[i] == water, case .body = k.part(at: SIMD2(x, y) - shift), Noise.hash(ca[i], cb[i], 99) > 0.1 else { return }
                 tone[i] -= 0.3
-            }
-            cells(k.x - r, k.y - r, k.x + r, k.y + r) { i, x, y in
-                guard mat[i] == water, case let .fin(a) = koiAt(k, x, y) else { return }
-                finAlpha[i] = max(finAlpha[i], a)
-                touched.append(i)
-            }
-        }
-        // Ripples: broken rings of lighter water; a splash of white where a koi broke the surface.
-        for r in ripples {
-            let age = t - r.t0, R = age * r.speed, fade = 1 - age / r.life, band = cell * 0.55
-            cells(r.x - R - cell, r.y - R - cell, r.x + R + cell, r.y + R + cell) { i, x, y in
-                guard mat[i] == water else { return }
-                let dist = hypot(x - r.x, y - r.y), e = abs(dist - R)
-                if e < band && Noise.hash(ca[i], cb[i], r.seed) > 0.3 {
-                    tone[i] += 0.42 * fade
-                    if age < 0.6 && e < band * 0.5 { white[i] = true; touched.append(i) }
-                }
-                if r.splash && age < 0.45 && dist < cell * 2.4
-                    && Noise.hash(ca[i], cb[i], r.seed + Int32(age * 12)) > 0.62 {
-                    white[i] = true
-                    touched.append(i)
-                }
             }
         }
         // Quantize the water.
         for i in 0..<N where live[i] {
             guard mat[i] == water else { idx[i] = still[i]; continue }
             var k = Self.pick(Self.waterRamp, tone[i], threshold(i), 2.6)
-            if k == P.navy && earth[i] > 0.6 { k = P.moss } else if k == P.cobalt && earth[i] > 0.72 { k = P.sage }
+            if k == P.navy && earth[i] > 0.6 { k = P.moss } else if k == P.cobalt && earth[i] > 0.74 { k = P.sage }
             idx[i] = k
         }
         // Despeckle: most lone cells take the colour all four of their neighbours share, so the
@@ -552,33 +593,61 @@ public final class PondScene {
         for i in (B + 1)..<(N - B - 1) where live[i] && mat[i] == water {
             let n0 = idx2[i - 1]
             if n0 != idx2[i] && n0 == idx2[i + 1] && n0 == idx2[i - B] && n0 == idx2[i + B]
-                && Noise.hash(ca[i], cb[i], s + 41) < 0.7 { idx[i] = n0 }
+                && Noise.hash(ca[i], cb[i], s + 41) < 0.8 { idx[i] = n0 }
         }
-        for i in touched {
-            if white[i] { idx[i] = P.white }
-            // Fins: dithered pale over whatever water is under them.
-            else if finAlpha[i] * 0.8 > threshold(i) { idx[i] = P.pale }
+        // Ripples: rings of lighter water, broken into runs.
+        for r in ripples {
+            let age = t - r.t0, R = age * r.speed, fade = 1 - age / r.life, band = cell * 0.5
+            cells(r.x - R - cell, r.y - R - cell, r.x + R + cell, r.y + R + cell) { i, x, y in
+                guard mat[i] == water else { return }
+                let dist = hypot(x - r.x, y - r.y), e = abs(dist - R)
+                let inner = !r.small && R > cell * 3.5 && abs(dist - (R - cell * 2.4)) < band
+                if (e < band || inner) && Noise.hash(ca[i], cb[i], r.seed) > (r.small ? 0.35 : 0.2) {
+                    var c = Self.lighter[Int(idx[i])]
+                    if !r.small && e < band && fade > 0.55 { c = Self.lighter[Int(c)] }
+                    if fade > (r.small ? 0.25 : 0.12) { idx[i] = c }
+                }
+                if r.splash && age < 0.45 && dist < cell * 2.6
+                    && Noise.hash(ca[i], cb[i], r.seed + Int32(age * 12)) > 0.55 { idx[i] = P.white }
+            }
         }
-        // Koi bodies, deepest first; pads and flowers stay on top of them. A koi swimming deep
-        // lets the water through in an ordered dither, as if seen through it.
+        // Koi, deepest first; pads and flowers stay on top of them. Fins first, so that a body
+        // always covers a fin.
         for i in koiCells { koiCell[i] = false }
         koiCells.removeAll(keepingCapacity: true)
         for k in fishes {
-            let r = k.length * 0.62, sunk = max(0, k.depth - 0.6) * 1.2
-            cells(k.x - r, k.y - r, k.x + r, k.y + r) { i, x, y in
-                guard mat[i] == water, threshold(i) >= sunk, case let .body(region, body) = koiAt(k, x, y) else { return }
-                idx[i] = Self.koiColour(region, body: body)
-                koiCell[i] = true
-                koiCells.append(i)
+            let deep = k.depth > 0.8
+            cells(k.lo.x, k.lo.y, k.hi.x, k.hi.y) { i, x, y in
+                guard mat[i] == water else { return }
+                switch k.part(at: SIMD2(x, y)) {
+                case .none:
+                    break
+                case let .fin(inner):
+                    // Thin and see-through: the palest of the water's own blues; fainter at the
+                    // fin's edge when the fish is deep.
+                    if !koiCell[i], !(deep && !inner) { idx[i] = deep ? P.steel : P.pale }
+                case .eye:
+                    idx[i] = P.ink
+                    koiCell[i] = true
+                    koiCells.append(i)
+                case let .body(along, across):
+                    idx[i] = Self.koiColour(region(of: k, along: along, across: across), rim: abs(across) > 0.7, deep: deep)
+                    koiCell[i] = true
+                    koiCells.append(i)
+                }
             }
+        }
+        // Food, floating where it fell.
+        for pellet in pellets {
+            guard let i = self.cell(at: SIMD2(pellet.x, pellet.y)), mat[i] == water, !koiCell[i] else { continue }
+            idx[i] = t - pellet.born < 0.35 ? P.white : P.beige
         }
         // Glints: a cell of light water flashes white for a frame or two.
         if config.glints {
             glints.removeAll { $0.until <= t }
-            let n = Float.random(in: 0..<1) < 0.6 ? 1 + Int.random(in: 0...1) : 0
-            for _ in 0..<n {
+            if Float.random(in: 0..<1) < 0.45 {
                 let i = Int.random(in: 0..<N)
-                if live[i] && mat[i] == water && base[i] > 0.62 { glints.append((i, t + 0.12 + Float.random(in: 0..<0.2))) }
+                if live[i] && mat[i] == water && base[i] > 0.6 { glints.append((i, t + 0.12 + Float.random(in: 0..<0.2))) }
             }
             for g in glints where idx[g.cell] == P.pale || idx[g.cell] == P.steel { idx[g.cell] = P.white }
         }
@@ -586,6 +655,18 @@ public final class PondScene {
             idx[bl.cell] = bl.heart
             let lit = sin(t * 0.9 + bl.phase) > -0.2
             for j in bl.petals { idx[j] = lit ? bl.petal : P.lime }
+        }
+        // Fireflies: a warm cell that drifts over everything, glowing and going dark.
+        if config.fireflies > 0 {
+            let w = Float(config.size.width), h = Float(config.size.height)
+            let top = Float(config.fade?.upperBound ?? 0) + cell
+            for n in 0..<config.fireflies {
+                let f = Float(n), glow = sin(t * (0.9 + 0.23 * f) + f * 2.4)
+                guard glow > 0.35 else { continue }
+                let x = w * (0.04 + 0.92 * Noise.value(t * 0.035 + f * 9.7, f * 3.1, s + 61))
+                let y = top + (h - top - cell) * Noise.value(t * 0.045 + f * 5.3, f * 7.9, s + 62)
+                if let i = self.cell(at: SIMD2(x, y)) { idx[i] = glow > 0.8 ? P.cream : P.beige }
+            }
         }
         // Dissolve into the island's black, ordered-dithered like everything else.
         if let fade = config.fade {

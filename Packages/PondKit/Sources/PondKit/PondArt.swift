@@ -24,16 +24,18 @@ final class PondArt {
     /// The koi at 256, 128, 64 and 32 px long.
     let koi: [KoiLevel]
 
-    /// One size of the koi sprites. All three fish share one pose, so they share the silhouette and
-    /// the body mask; their colours are flat regions: 1 fin, 2 cream, 3 red, 4 orange, 5 black.
+    /// One size of the koi sprites. All three fish share one pose, so they share the body mask;
+    /// their colours are flat regions: 1 fin, 2 cream, 3 red, 4 orange, 5 black.
     struct KoiLevel {
         let width: Int
         let height: Int
-        /// The body's axis, in rows from the top.
-        let axis: Float
-        let alpha: [Float]
-        let body: [Float]
         let kinds: [[UInt8]]
+        /// The columns the body spans, nose to tail root, and for each column the body's middle
+        /// row and half its height: where to read a koi's pattern for a place along and across it.
+        let first: Int
+        let last: Int
+        let mid: [Float]
+        let half: [Float]
     }
 
     private init?() {
@@ -82,12 +84,9 @@ final class PondArt {
     /// average, so patches stay pure instead of mixing into beige.
     private static func levels(kinds images: [CGImage], body bodyImage: CGImage) -> [KoiLevel] {
         let W = bodyImage.width, H = bodyImage.height, n = W * H
-        let bodyPx = pixels(bodyImage), alphaPx = pixels(images[0], width: W, height: H)
-        var alpha = [Float](repeating: 0, count: n), body = [Float](repeating: 0, count: n)
-        for i in 0..<n {
-            alpha[i] = Float(alphaPx[i * 4 + 3]) / 255
-            body[i] = Float(bodyPx[i * 4]) / 255
-        }
+        let bodyPx = pixels(bodyImage)
+        var body = [Float](repeating: 0, count: n)
+        for i in 0..<n { body[i] = Float(bodyPx[i * 4]) / 255 }
         var full: [[UInt8]] = []
         for (k, image) in images.enumerated() {
             let px = pixels(image, width: W, height: H)
@@ -113,21 +112,16 @@ final class PondArt {
         var f = 1
         while f <= 8 {
             let w = W / f, h = H / f
-            var la = [Float](repeating: 0, count: w * h), lb = [Float](repeating: 0, count: w * h)
+            var lb = [Float](repeating: 0, count: w * h)
             var lk = [[UInt8]](repeating: [UInt8](repeating: 0, count: w * h), count: full.count)
             var count = [Float](repeating: 0, count: 6)
             for y in 0..<h {
                 for x in 0..<w {
                     let j = y * w + x
-                    var a: Float = 0, bo: Float = 0
+                    var bo: Float = 0
                     for yy in 0..<f {
-                        for xx in 0..<f {
-                            let i = (y * f + yy) * W + x * f + xx
-                            a += alpha[i]
-                            bo += body[i]
-                        }
+                        for xx in 0..<f { bo += body[(y * f + yy) * W + x * f + xx] }
                     }
-                    la[j] = a / Float(f * f)
                     lb[j] = bo / Float(f * f)
                     for k in full.indices {
                         for c in 0..<6 { count[c] = 0 }
@@ -143,7 +137,21 @@ final class PondArt {
                     }
                 }
             }
-            result.append(KoiLevel(width: w, height: h, axis: Float(H) / Float(f) / 2, alpha: la, body: lb, kinds: lk))
+            var mid = [Float](repeating: Float(h) / 2, count: w), half = [Float](repeating: 0, count: w)
+            var first = w, last = -1
+            for x in 0..<w {
+                var top = -1, bottom = -1
+                for y in 0..<h where lb[y * w + x] >= 0.5 {
+                    if top < 0 { top = y }
+                    bottom = y
+                }
+                guard top >= 0 else { continue }
+                mid[x] = Float(top + bottom) / 2
+                half[x] = Float(bottom - top + 1) / 2
+                first = min(first, x)
+                last = max(last, x)
+            }
+            result.append(KoiLevel(width: w, height: h, kinds: lk, first: min(first, last), last: max(last, 0), mid: mid, half: half))
             f *= 2
         }
         return result
