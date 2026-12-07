@@ -1,8 +1,10 @@
 # Koi pond (prototype)
 
 An ambient pixel-art koi pond for the notch, made from a Blender render of a koi pond. These are
-the browser prototypes; the app's version (night palette only) is `Packages/PondKit` (the
-renderer, a port of `pond.js`) and `Topsail/Pond` (its views and art).
+the browser prototypes; the app's version (night palette only) is `Packages/PondKit` and
+`Topsail/Pond` (its views and art). The app's still pond is a port of `pond.js`; its koi have
+since moved on (a jointed spine with drawn fins, which mind the pointer), so the koi here are the
+earlier sprite-sampled ones.
 
 - `index.html`: the study. The live pond, the pipeline stage by stage, the koi sprites, the palette.
 - `notch.html`: the pond in the island at real size. A: on idle, a koi swims under the notch.

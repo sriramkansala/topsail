@@ -34,8 +34,8 @@ pointer to it.
 
 **Switched off until you turn them on** (Settings › Features): a file shelf with AirDrop, Apple
 Reminders, Keep Awake, a teleprompter and a pixel-art koi pond (with nothing going on, the island
-opens onto it, with the time and date; click to feed the koi; now and then one swims under the
-notch); and, in the direct download, AI coding agents (Claude
+opens onto it, with the time and date; the koi mind your pointer and come for the food you drop;
+now and then one swims under the notch); and, in the direct download, AI coding agents (Claude
 Code, Codex, Cursor and Antigravity: progress, and Approve or Deny, in the notch), other apps'
 notifications, an Apps page (Terminal, Chrome, YouTube) and automatic updates. English, French and
 Spanish.
