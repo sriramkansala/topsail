@@ -36,7 +36,12 @@ final class NotchWindowController: NSWindowController {
         let model = NotchViewModel(nowPlaying: nowPlaying, activities: activities, calendar: calendar,
                                    linear: linear, voice: voice, system: system, clipboard: clipboard,
                                    features: features, settings: settings)
-        clipboard.onCopy = { [weak activities] in activities?.post(.copied) }
+        // A copy in another app: a toast says so (with a glimpse of it, when Topsail may read
+        // the clipboard), and for the next minute the island opens on the clipboard.
+        clipboard.onCopy = { [weak activities, weak model] item in
+            model?.noteCopy()
+            activities?.post(.copied(snippet: item?.snippet))
+        }
         voice.onPresent = { [weak model] in model?.presentVoice() }
         linear.onDue = { [weak activities] issues in
             guard let first = issues.first else { return }
@@ -157,14 +162,27 @@ final class NotchWindowController: NSWindowController {
         fatalError("init(coder:) is not supported")
     }
 
-    /// Typing in the island (a reminder, a voice note's rename) made the panel key; once the
-    /// island closes, keystrokes must go back to the app the user is in, not to Topsail. Ordering
-    /// the panel out and in drops key status without activating anything.
+    /// Clicking or typing in the island (a button, a reminder, a voice note's rename) made the
+    /// panel key; once the island closes, keystrokes must go back to the app the user is in, not
+    /// to Topsail. A key panel that is ordered out drops the keyboard without activating
+    /// anything, so the island's panel passes it to a second panel nobody can see, and that one
+    /// is ordered out.
+    ///
+    /// The island's own panel must not be the one ordered out and back in: that stalls what it
+    /// draws for a quarter of a second (four frames at fifteen a second) at the very moment the
+    /// island starts to close. The continuity suite caught it, and only with the screen
+    /// unlocked, because behind the lock screen the panel never gets the keyboard at all.
     private func giveUpKeyboard() {
-        guard let window, window.isKeyWindow else { return }
-        window.orderOut(nil)
-        window.orderFrontRegardless()
+        guard let panel = window as? NotchPanel, panel.isKeyWindow else { return }
+        panel.refusesKey = true
+        keyDrain.setFrameOrigin(panel.frame.origin)
+        keyDrain.orderFrontRegardless()
+        keyDrain.makeKey()
+        keyDrain.orderOut(nil)
+        panel.refusesKey = false
     }
+
+    private lazy var keyDrain = KeyDrainPanel()
 
     /// A collapsed island lets clicks through to the menu bar, unless it is showing a notice that
     /// can be clicked.
@@ -173,6 +191,13 @@ final class NotchWindowController: NSWindowController {
     }
 
     #if DEBUG
+    /// For the continuity suite's starting state, a closed island that does not hold the
+    /// keyboard: the suite launches Topsail in front, which hands its panel the keyboard, where
+    /// the real app starts in the background.
+    func testGiveUpKeyboard() {
+        giveUpKeyboard()
+    }
+
     func preview(_ activity: String) {
         let lowPowerMode: LowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled ? .on : .off
         switch activity {
@@ -191,7 +216,9 @@ final class NotchWindowController: NSWindowController {
         case "headphones":
             // The App Store build's card: no battery.
             model.activities.post(.audioDevice(name: "Headphones", battery: nil))
-        case "copied": model.activities.post(.copied)
+        case "keep-awake": model.activities.post(.keepAwake(on: true))
+        case "volume": model.activities.post(.volume(level: 0.6, muted: false))
+        case "copied": model.activities.post(.copied(snippet: "Harbour lights at dusk"))
         case let name where name.hasPrefix("recording") || name == "countdown": model.features.recorder.preview(name)
         case "koi": model.startKoiPass(first: true)
         default: break
