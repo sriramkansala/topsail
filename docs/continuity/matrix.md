@@ -432,13 +432,14 @@ the cases the rules single out are run in full:
 What is not in the matrix, and why: voice notes (they need the microphone and Linear); real
 drags of files onto the shelf (a drag session cannot be made up without controlling the
 mouse); the Settings window (not the island). Icons and colours are not something a motion
-trace can judge; the filmstrips in `evidence/` are there for the eye.
+trace can judge; the filmstrips (`--film`) are there for the eye.
 
 ## Evidence
 
-`docs/continuity/evidence/` holds filmstrips cut from 60 fps ScreenCaptureKit films of the real
-notch window (made-up data only): `<cell>.before.png` on the code before the fixes and
-`<cell>.after.png` after. `evidence/films/` has each of those cells as its own short film
-(`<cell>.before.mov`, `<cell>.after.mov`). Filming needs the screen unlocked; so does anything
-to do with the keyboard, which the island's panel is never given behind the lock screen.
-`docs/continuity/report.md` has the counts before and after.
+`scripts/continuity.sh --film` cuts filmstrips from 60 fps ScreenCaptureKit films of the real
+notch window (made-up data only) into `docs/continuity/evidence/`: `<cell>.<label>.png`, and
+each cell as its own short film in `evidence/films/` (`<cell>.<label>.mov`). That folder is
+ignored by git, so films stay on the Mac that made them. The before and after set made for the
+report is on the `claude/island-continuity-698106` branch (see `report.md`). Filming needs the
+screen unlocked; so does anything to do with the keyboard, which the island's panel is never
+given behind the lock screen. `docs/continuity/report.md` has the counts before and after.

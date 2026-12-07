@@ -12,4 +12,7 @@ xcuserdata/
 .claude/
 orchestrator/
 
+# Continuity suite films and strips (scripts/continuity.sh --film); kept out of the repository
+docs/continuity/evidence/
+
 .DS_Store
